@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <!-- Subtle outer context-style ring (left) & split 5h/weekly ring (right) -->
+  <!-- Context ring (left-shifted) -->
+  <circle cx="42" cy="64" r="24" stroke="#9ca3af" stroke-opacity="0.32" stroke-width="8"/>
+  <path d="M42 40 A24 24 0 0 1 65.5 68.8" stroke="#6b7280" stroke-width="8" stroke-linecap="round"/>
+  <!-- Split quota ring (right-shifted): 110deg upper + 180deg lower + center diamond -->
+  <path d="M68.3 50.2 A24 24 0 0 1 107.7 50.2" stroke="#6b7280" stroke-width="8" stroke-linecap="round"/>
+  <path d="M112 64 A24 24 0 0 1 64 64" stroke="#6b7280" stroke-width="8" stroke-linecap="round"/>
+  <rect x="82.5" y="58.5" width="11" height="11" rx="1.5" transform="rotate(45 88 64)" fill="#9ca3af" fill-opacity="0.72"/>
+</svg>

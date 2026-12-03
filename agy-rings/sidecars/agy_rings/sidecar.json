@@ -1,0 +1,20 @@
+{
+  "command": "node",
+  "args": [
+    "server.mjs"
+  ],
+  "description": "Minimal dual-ring monitor for conversation context usage and 5-hour / weekly remaining quotas.",
+  "display_name": "Antigravity Rings",
+  "has_web_ui": true,
+  "restart_policy": "always",
+  "ui_config": {
+    "display_name": "Antigravity Rings",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/",
+        "title": "Antigravity Rings"
+      }
+    ]
+  }
+}
