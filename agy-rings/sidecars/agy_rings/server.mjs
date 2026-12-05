@@ -21,11 +21,20 @@ const contextCache = createContextCache();
 const quotaClient = createQuotaClient();
 const settingsStore = createSettingsStore();
 
-export async function inspectPane(conversationId, estimate = null) {
+export async function inspectPane(conversationId, estimate = null, options = {}) {
   const dbPath = resolveConversationDb(conversationId, conversationDirs);
   const snapshot = dbPath ? contextCache.read(dbPath) : null;
+  if (conversationId) {
+    if (dbPath && snapshot) {
+      quotaClient.observeConversation(conversationId, snapshot.lastRequestIndex);
+    } else if (!dbPath) {
+      quotaClient.observeConversation(conversationId, -1);
+    }
+  }
   const context = buildContextView(snapshot, estimate);
-  const quotaGroups = await quotaClient.read();
+  const quotaGroups = await quotaClient.read({
+    reason: options?.quotaRefreshReason || null,
+  });
   const settings = settingsStore.read();
   return { context, quotaGroups, style: settings.style };
 }
@@ -506,7 +515,7 @@ function buildPanelHtml() {
         const res = await fetch('/api/status', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ conversationId: convId }),
+          body: JSON.stringify({ conversationId: convId, initial: Boolean(syncSettings) }),
         });
         if (!res.ok) return;
         const data = await res.json();
@@ -648,7 +657,9 @@ if (isMain) {
     app.page('/', () => html);
     app.api('/api/status', async (data = {}) => {
       const convId = data?.conversationId || app.config?.conversationId || '';
-      const info = await inspectPane(convId);
+      const info = await inspectPane(convId, null, {
+        quotaRefreshReason: data?.initial ? 'sidebar' : null,
+      });
       return {
         ...info,
         settings: settingsStore.read(),

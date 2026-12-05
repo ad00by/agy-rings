@@ -73,6 +73,8 @@ function createPageRuntime(owner, bundleHash, paths, defaultStyle) {
   const paneMap = new Map();
   let disposed = false;
   let nextPaneKey = 1;
+  let quotaHoverNonce = 0;
+  let quotaManualNonce = 0;
 
   const escapeHtml = value => String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -216,6 +218,9 @@ function createPageRuntime(owner, bundleHash, paths, defaultStyle) {
     .ar-btn:hover,
     .ar-btn[data-open="true"] {
       background: var(--ar-hover-bg);
+    }
+    .ar-quota-btn {
+      cursor: pointer;
     }
     .ar-svg {
       width: 16px;
@@ -369,7 +374,7 @@ function createPageRuntime(owner, bundleHash, paths, defaultStyle) {
               transform="rotate(-90 9 9)" />
           </svg>
         </button>
-        <button type="button" class="ar-btn ar-quota-btn" aria-label="Model quota remaining">
+        <button type="button" class="ar-btn ar-quota-btn" aria-label="Model quota remaining (click to refresh)">
           <svg class="ar-svg" viewBox="0 0 18 18" aria-hidden="true">
             <path class="ar-track ar-sw" d="${paths.upperPath}" stroke-width="${defaultStyle.ringStrokeWidth}" />
             <path class="ar-arc ar-q-top ar-sw" d="${paths.upperPath}" stroke-width="${defaultStyle.ringStrokeWidth}"
@@ -539,6 +544,12 @@ function createPageRuntime(owner, bundleHash, paths, defaultStyle) {
 
     quotaBtn.addEventListener('pointerenter', () => {
       activeTarget = 'quota';
+      quotaHoverNonce += 1;
+      renderPopover();
+    });
+    quotaBtn.addEventListener('click', () => {
+      activeTarget = 'quota';
+      quotaManualNonce += 1;
       renderPopover();
     });
     quotaBtn.addEventListener('pointerleave', () => {
@@ -647,6 +658,10 @@ function createPageRuntime(owner, bundleHash, paths, defaultStyle) {
         hash: bundleHash,
         path: location.pathname,
         panes: syncFooters(),
+        quotaRefresh: {
+          hoverNonce: quotaHoverNonce,
+          manualNonce: quotaManualNonce,
+        },
       };
     },
     apply(paneKey, payload, caller) {
@@ -781,6 +796,8 @@ export function startRingInjector({ inspectPane, productRoots = [], portFile = D
       frameId: null,
       origin: new URL(target.url).origin,
       lastPayloads: new Map(),
+      lastQuotaHoverNonce: null,
+      lastQuotaManualNonce: null,
       closed: false,
     };
 
@@ -803,6 +820,8 @@ export function startRingInjector({ inspectPane, productRoots = [], portFile = D
           if (ctx.auxData?.isDefault && ctx.auxData.frameId === entry.frameId) {
             entry.contextId = ctx.origin === entry.origin ? ctx.uniqueId : null;
             entry.lastPayloads.clear();
+            entry.lastQuotaHoverNonce = null;
+            entry.lastQuotaManualNonce = null;
           }
         } else if (
           msg.method === 'Runtime.executionContextsCleared' ||
@@ -911,18 +930,42 @@ export function startRingInjector({ inspectPane, productRoots = [], portFile = D
             }
             if (!ok) continue;
             entry.lastPayloads.clear();
+            entry.lastQuotaHoverNonce = null;
+            entry.lastQuotaManualNonce = null;
             state = await evaluate(entry, ctxId, `globalThis.__agyRingsDeck?.readState(${owner}) ?? null`);
           }
           if (!state || !Array.isArray(state.panes)) continue;
+
+          let quotaRefreshReason = null;
+          const qr = state.quotaRefresh;
+          if (qr && Number.isInteger(qr.hoverNonce) && Number.isInteger(qr.manualNonce)) {
+            if (entry.lastQuotaHoverNonce === null || entry.lastQuotaManualNonce === null) {
+              entry.lastQuotaHoverNonce = qr.hoverNonce;
+              entry.lastQuotaManualNonce = qr.manualNonce;
+            } else {
+              if (qr.manualNonce > entry.lastQuotaManualNonce) {
+                quotaRefreshReason = 'manual';
+              } else if (qr.hoverNonce > entry.lastQuotaHoverNonce) {
+                quotaRefreshReason = 'hover';
+              }
+              entry.lastQuotaHoverNonce = qr.hoverNonce;
+              entry.lastQuotaManualNonce = qr.manualNonce;
+            }
+          }
 
           const activeKeys = new Set(state.panes.map(p => p.key));
           for (const key of entry.lastPayloads.keys()) {
             if (!activeKeys.has(key)) entry.lastPayloads.delete(key);
           }
 
-          for (const pane of state.panes) {
+          for (let i = 0; i < state.panes.length; i++) {
+            const pane = state.panes[i];
             if (stopped) break;
-            const payload = await inspectPane(pane.conversationId, pane.estimate);
+            const payload = await inspectPane(
+              pane.conversationId,
+              pane.estimate,
+              i === 0 && quotaRefreshReason ? { quotaRefreshReason } : undefined
+            );
             const serialized = JSON.stringify(payload);
             if (entry.lastPayloads.get(pane.key) === serialized) continue;
             const applied = await evaluate(

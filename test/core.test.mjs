@@ -12,12 +12,14 @@ import {
   parseProtoFields,
 } from '../agy-rings/sidecars/agy_rings/context_reader.mjs';
 import {
+  createQuotaClient,
   formatEnglishReset,
   getQuotaTone,
   isLoopbackUrl,
   matchQuotaGroup,
   normalizeQuotaGroups,
   QUOTA_COLORS,
+  QUOTA_REFRESH_POLICY,
 } from '../agy-rings/sidecars/agy_rings/quota_reader.mjs';
 import {
   buildRuntimeCode,
@@ -233,4 +235,168 @@ test('split arc geometry, shade derivation, runtime bundle syntax, and loopback 
   assert.equal(isLoopbackUrl('http://127.0.0.1:5387/healthz'), true);
   assert.equal(isLoopbackUrl('http://localhost:9222/json/list'), true);
   assert.equal(isLoopbackUrl('https://example.com/api'), false);
+});
+
+function makeMockQuotaPayload(pct5h, resetIso = '2026-12-05T15:00:00Z') {
+  return {
+    response: {
+      groups: [
+        {
+          displayName: 'Gemini Models',
+          buckets: [
+            { window: '5h', remainingFraction: pct5h / 100, resetTime: resetIso },
+            { window: 'weekly', remainingFraction: 0.80, resetTime: '2026-12-10T00:00:00Z' },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+test('quota client stays idle with zero forceRefresh and ignores tab-switch baselines', async () => {
+  const calls = [];
+  const fetchImpl = async (_url, opts) => {
+    calls.push(JSON.parse(opts.body));
+    return { ok: true, json: async () => makeMockQuotaPayload(82) };
+  };
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const client = createQuotaClient(env, { fetchImpl });
+
+  const t0 = Date.parse('2026-12-05T12:00:00Z');
+  // Cold read + idle polling over 10 minutes
+  await client.read({ nowMs: t0 });
+  client.observeConversation('conv-a', 12, t0);
+  client.observeConversation('conv-b', 45, t0 + 1000);
+  client.observeConversation('conv-a', 12, t0 + 2000);
+
+  for (let s = 1; s <= 600; s += 5) {
+    await client.read({ nowMs: t0 + s * 1000 });
+  }
+  assert.ok(calls.length > 10);
+  assert.equal(calls.filter(c => c.forceRefresh === true).length, 0);
+
+  // Brand-new conversation starts at -1, then completes first turn at idx 0
+  assert.equal(client.observeConversation('conv-new', -1, t0 + 610_000), false);
+  assert.equal(client.observeConversation('conv-new', 0, t0 + 612_000), true);
+  // Before 4s debounce -> still not forced
+  await client.read({ nowMs: t0 + 615_000 });
+  assert.equal(calls.filter(c => c.forceRefresh === true).length, 0);
+  // At 4s debounce -> fires exactly 1 forceRefresh
+  await client.read({ nowMs: t0 + 616_000 });
+  assert.equal(calls.filter(c => c.forceRefresh === true).length, 1);
+  // Subsequent idle ticks do not force again
+  await client.read({ nowMs: t0 + 660_000 });
+  assert.equal(calls.filter(c => c.forceRefresh === true).length, 1);
+});
+
+test('quota client refreshes mid-run every 30s during continuous tool calls and flushes after stop', async () => {
+  const calls = [];
+  let pct = 80;
+  const fetchImpl = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push({ forced: Boolean(body.forceRefresh), pct });
+    if (body.forceRefresh) pct -= 1;
+    return { ok: true, json: async () => makeMockQuotaPayload(pct) };
+  };
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const client = createQuotaClient(env, { fetchImpl });
+
+  const t0 = Date.parse('2026-12-05T12:00:00Z');
+  await client.read({ nowMs: t0 });
+  client.observeConversation('conv-long', 1, t0);
+
+  // Simulate continuous tool calls every 2.5s for 70s (would starve naive trailing debounce)
+  let idx = 1;
+  for (let ms = 2500; ms <= 70_000; ms += 2500) {
+    idx += 1;
+    client.observeConversation('conv-long', idx, t0 + ms);
+    await client.read({ nowMs: t0 + ms });
+  }
+  const forcedDuringRun = calls.filter(c => c.forced).length;
+  assert.equal(forcedDuringRun, 2, 'should force-refresh at ~30s and ~60s during continuous activity');
+
+  // Activity stops at 70s; trailing flush fires once 30s cooldown from ~62.5s expires
+  await client.read({ nowMs: t0 + 75_000 });
+  assert.equal(calls.filter(c => c.forced).length, 2);
+  await client.read({ nowMs: t0 + 95_000 });
+  assert.equal(calls.filter(c => c.forced).length, 3);
+  // Idle afterward -> no further forced refreshes
+  await client.read({ nowMs: t0 + 200_000 });
+  assert.equal(calls.filter(c => c.forced).length, 3);
+});
+
+test('quota client enforces hover/sidebar/manual cooldowns, resetTime guard, backoff, and single-flight', async () => {
+  const calls = [];
+  let failNext = false;
+  let releasePending = null;
+  let holdFirst = false;
+
+  const fetchImpl = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    calls.push({ forced: Boolean(body.forceRefresh) });
+    if (holdFirst) {
+      holdFirst = false;
+      await new Promise(resolve => { releasePending = resolve; });
+    }
+    if (failNext) {
+      return { ok: false, status: 429, json: async () => ({}) };
+    }
+    return { ok: true, json: async () => makeMockQuotaPayload(75, '2026-12-05T12:10:00Z') };
+  };
+  const env = { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000', ANTIGRAVITY_CSRF_TOKEN: 'tok' };
+  const client = createQuotaClient(env, { fetchImpl });
+
+  const t0 = Date.parse('2026-12-05T12:00:00Z');
+  // Single-flight: non-forced call in flight, manual click arrives concurrently -> runs sequentially, not concurrently
+  holdFirst = true;
+  const pCache = client.read({ nowMs: t0 });
+  const pManual = client.read({ nowMs: t0 + 100, reason: 'manual' });
+  assert.equal(calls.length, 1, 'second call must wait instead of firing concurrently');
+  releasePending();
+  await Promise.all([pCache, pManual]);
+  assert.deepEqual(calls.map(c => c.forced), [false, true]);
+
+  // Manual cooldown (5s) and hover/sidebar cooldown (15s)
+  await client.read({ nowMs: t0 + 3_000, reason: 'manual' });
+  assert.equal(calls.filter(c => c.forced).length, 1);
+  await client.read({ nowMs: t0 + 6_000, reason: 'manual' });
+  assert.equal(calls.filter(c => c.forced).length, 2);
+  await client.read({ nowMs: t0 + 15_000, reason: 'hover' });
+  assert.equal(calls.filter(c => c.forced).length, 2);
+  await client.read({ nowMs: t0 + 21_500, reason: 'sidebar' });
+  assert.equal(calls.filter(c => c.forced).length, 3);
+
+  // Crossing resetTime (12:10:00Z) triggers 1 refresh, then 60s clock-skew guard blocks repeats
+  const tReset = Date.parse('2026-12-05T12:10:01Z');
+  await client.read({ nowMs: tReset });
+  assert.equal(calls.filter(c => c.forced).length, 4);
+  await client.read({ nowMs: tReset + 20_000 });
+  assert.equal(calls.filter(c => c.forced).length, 4);
+  await client.read({ nowMs: tReset + QUOTA_REFRESH_POLICY.resetCooldownMs + 1000 });
+  assert.equal(calls.filter(c => c.forced).length, 5);
+
+  // Backoff on 429: 2m -> 5m -> 15m, keeps cached data, resets on recovery
+  failNext = true;
+  const tFail1 = tReset + 120_000;
+  const resAfter429 = await client.read({ nowMs: tFail1, reason: 'manual' });
+  assert.equal(resAfter429[0].fiveHour.remainingPct, 75, 'keeps cached data on failure');
+  assert.equal(client.getDebugState().consecutiveFailures, 1);
+  assert.equal(client.getDebugState().backoffUntil, tFail1 + 120_000);
+
+  // During 2m backoff window, even manual click cannot force-refresh
+  const forcedBefore = calls.filter(c => c.forced).length;
+  await client.read({ nowMs: tFail1 + 60_000, reason: 'manual' });
+  assert.equal(calls.filter(c => c.forced).length, forcedBefore);
+
+  // Second failure escalates to 5m backoff
+  const tFail2 = tFail1 + 120_000;
+  await client.read({ nowMs: tFail2, reason: 'manual' });
+  assert.equal(client.getDebugState().consecutiveFailures, 2);
+  assert.equal(client.getDebugState().backoffUntil, tFail2 + 300_000);
+
+  // Recovery after 5m backoff clears consecutiveFailures & backoffUntil
+  failNext = false;
+  await client.read({ nowMs: tFail2 + 300_000, reason: 'manual' });
+  assert.equal(client.getDebugState().consecutiveFailures, 0);
+  assert.equal(client.getDebugState().backoffUntil, 0);
 });
